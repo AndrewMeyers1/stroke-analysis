@@ -1,0 +1,271 @@
+---
+title: "4052final"
+author: "Andrew Meyers, Enze Wu"
+date: "2026-04-26"
+output: pdf_document
+---
+```{r}
+library(caret)
+library(pROC)
+library(randomForest)
+library(xgboost)
+```
+
+```{r}
+stroke <- read.csv(file.choose())
+str(stroke)
+```
+
+```{r}
+stroke$gender <- as.factor(stroke$gender)
+stroke$hypertension <- as.factor(stroke$hypertension)
+stroke$heart_disease <- as.factor(stroke$heart_disease)
+stroke$ever_married <- as.factor(stroke$ever_married)
+stroke$work_type <- as.factor(stroke$work_type)
+stroke$Residence_type <- as.factor(stroke$Residence_type)
+stroke$bmi <- as.numeric(stroke$bmi)
+stroke$smoking_status <- as.factor(stroke$smoking_status)
+
+stroke <- na.omit(stroke)
+str(stroke)
+```
+```{r}
+summary(stroke)
+```
+```{r}
+set.seed(4052)
+n <- nrow(stroke)
+train_id <- sample(1:n,n*0.8)
+train <- stroke[train_id,]
+test <- stroke[-train_id,]
+weight1 <- nrow(train)/sum(train$stroke == 1)
+weight0 <- nrow(train)/sum(train$stroke == 0)
+w <- ifelse(train$stroke == 1,weight1,weight0)
+
+dummies <- dummyVars(stroke ~ ., data = train)
+train_x <- as.data.frame(predict(dummies, train))
+test_x <- as.data.frame(predict(dummies, test))
+train_y <- as.numeric(as.character(train$stroke))
+test_y <- as.numeric(as.character(test$stroke))
+```
+
+```{r}
+summary(train_x)
+summary(test_x)
+summary(train_y)
+summary(test_y)
+```
+
+Ordinary Logistic Regression
+```{r}
+glm_fit <- glm(stroke ~ . -id, data = train, family = binomial)
+glm_pred <- predict(glm_fit, test, type = "response")
+```
+
+
+Weighted Logistic Reg
+```{r}
+glm_w_fit <- glm(stroke ~ . -id, data = train, family = binomial, weights = w)
+glm_w_pred <- predict(glm_w_fit, test, type = "response")
+```
+
+Random Forest
+- Prior Version effectively downsampled non-stroke cases (IE ensuring an equal number of observations for each class is used in each tree)
+- New appraoch does not make use of sampsize because using classwt and sampsize tends to over correct
+- I've also increased the number of trees and limited the number of parameters that can be used at each tree to make less correlated trees.
+```{r}
+#inverseFreq <- sum(train$stroke == 0)/sum(train$stroke == 1)
+
+rf_fit <- randomForest(
+  x = train_x,
+  y = as.factor(train_y),
+  ntree = 1000,
+  mtry = 4,
+  sampsize = c(sum(train_y==1), sum(train_y==1))
+)
+
+rf_pred <- predict(rf_fit, test_x, type = "prob")[,2]
+```
+
+```{r}
+set.seed(4052)
+
+mtry_grid <- c(2,3,4, 5, 6,7,8,9,10)
+nodesize_grid <- c(1, 3,5, 10,15,20,25)
+
+results <- data.frame()
+
+folds <- createFolds(train$stroke, k = 5, list = TRUE, returnTrain = FALSE)
+
+for (m in mtry_grid) {
+  for (n in nodesize_grid) {
+    #Create a vector of AUCs for this fold
+    aucs <- c()
+    #For each fold
+    for (fold in 1:k) {
+      #For current fold, get indexes of test data
+      testIndexes<- folds[[fold]]
+      testData <- train[testIndexes, ]
+      trainData <- train[-testIndexes, ]
+      
+      rf <- randomForest(as.factor(trainData$stroke)~.-id,
+        ntree = 1000,
+        #These are the variables we are CV-ing
+        mtry = m,
+        nodesize = n,
+        #Ensure they are built with stroke data
+        sampsize = c(sum(trainData$stroke==1), sum(trainData$stroke==1)),
+        data = trainData
+      )
+      
+      pred <- predict(rf, testData, type = "prob")[,2]
+      
+      auc_val <- as.numeric(pROC::auc(testData$stroke, pred))
+      aucs <- c(aucs, auc_val)
+    }
+    
+    results <- rbind(results, data.frame(
+      mtry = m,
+      nodesize = n,
+      mean_auc = mean(aucs)
+    ))
+  }
+}
+results[which.max(results$mean_auc), ]
+best <- results[which.max(results$mean_auc), ]
+
+rf_fit_final <- randomForest(as.factor(train$stroke) ~.-id,
+  ntree = 1000,
+  mtry = best$mtry,
+  nodesize = best$nodesize,
+  sampsize = c(sum(train_y==1), sum(train_y==1)), data = train
+)
+
+rf_pred <- predict(rf_fit_final, test, type = "prob")[,2]
+```
+
+
+XGBOOST Model
+```{r}
+# class weight
+neg <- sum(train_y == 0)
+pos <- sum(train_y == 1)
+
+dtrain <- xgb.DMatrix(data=as.matrix(train_x),label=train_y)
+dtest <- xgb.DMatrix(data=as.matrix(test_x),label=test_y)
+
+params <- list(objective = "reg:logistic",
+  max_depth = 4,
+  learning_rate = 0.05,
+  subsample = 0.8,
+  colsample_bytree = 0.8,
+  scale_pos_weight = neg/pos,
+  eval_metric = "auc")
+
+xgb_fit <- xgb.train(params=params,data=dtrain,nrounds=300)
+
+xgb_pred <- predict(xgb_fit, dtest)
+```
+
+Calculating best Threshold for Random forest
+-I basically ignore this as it is not super meaningful in this case
+```{r}
+best_thresh <- coords(
+  roc_rf,
+  x = "best",
+  best.method = "youden",
+  ret = "threshold"
+)
+
+best_thresh
+```
+
+
+Test Data
+```{r}
+test_y_num <- as.numeric(as.character(test_y))
+
+# 0.5 cutoff
+glm_class <- ifelse(glm_pred >= 0.5, 1, 0)
+glm_w_class <- ifelse(glm_w_pred >= 0.5, 1, 0)
+rf_class <- ifelse(rf_pred >= 0.45, 1, 0)
+xgb_class <- ifelse(xgb_pred >= 0.5, 1, 0)
+
+# ROC-AUC
+glm_auc <- auc(roc(test_y_num, glm_pred))
+glm_w_auc <- auc(roc(test_y_num, glm_w_pred))
+rf_auc <- auc(roc(test_y_num, rf_pred))
+xgb_auc <- auc(roc(test_y_num, xgb_pred))
+
+# confusion matrices
+glm_error <- mean(glm_class != test_y_num)
+glm_recall <- mean(glm_class[test_y_num==1]==1)
+glm_specif <- mean(glm_class[test_y_num==0]==0)
+glm_preci <- sum(glm_class==1 & test_y_num==1)/sum(glm_class==1)
+
+glm_w_error <- mean(glm_w_class != test_y_num)
+glm_w_recall <- mean(glm_w_class[test_y_num==1]==1)
+glm_w_specif <- mean(glm_w_class[test_y_num==0]==0)
+glm_w_preci <- sum(glm_w_class==1 & test_y_num==1)/sum(glm_w_class==1)
+
+rf_error <- mean(rf_class != test_y_num)
+rf_recall <- mean(rf_class[test_y_num==1]==1)
+rf_specif <- mean(rf_class[test_y_num==0]==0)
+rf_preci <- sum(rf_class==1 & test_y_num==1)/sum(rf_class==1)
+
+xgb_error <- mean(xgb_class != test_y_num)
+xgb_recall <- mean(xgb_class[test_y_num==1]==1)
+xgb_specif <- mean(xgb_class[test_y_num==0]==0)
+xgb_preci <- sum(xgb_class==1 & test_y_num==1)/sum(xgb_class==1)
+
+# Comparison table
+results <- data.frame(
+  Model = c("Ordinary logistic regression","Weighted logistic regression",
+            "Random forest with subsampling","Gradient boosting with weights"),
+  ROC_AUC = c(glm_auc, glm_w_auc, rf_auc, xgb_auc),
+  Error_Rate = c(glm_error, glm_w_error, rf_error, xgb_error),
+  Recall = c(glm_recall, glm_w_recall, rf_recall, xgb_recall),
+  Specificity = c(glm_specif, glm_w_specif, rf_specif, xgb_specif),
+  Precision = c(glm_preci, glm_w_preci, rf_preci, xgb_preci))
+
+results
+
+roc_glm <- roc(test_y_num, glm_pred)
+roc_glm_w <- roc(test_y_num, glm_w_pred)
+roc_rf <- roc(test_y_num, rf_pred)
+roc_xgb <- roc(test_y_num, xgb_pred)
+
+plot(roc_glm, col="black", lwd=2,main="ROC Curves for Stroke Prediction Models")
+plot(roc_glm_w, col="blue", lwd=2, add=TRUE)
+plot(roc_rf, col="darkgreen", lwd=2, add=TRUE)
+plot(roc_xgb, col="red", lwd=2, add=TRUE)
+```
+
+- Current Results
+- Any decrease in threshold does not significantly improve recall without a major sacrifice in overall accuracy.
+- Current have CVed the optimal node count and mtry
+- Oversampling the data did not significantly improve the random forest, likely because it is functionally identically to the current approach.
+
+Some Random Forest Figures
+```{r}
+varImpPlot(rf_fit_final)
+
+```
+
+We can see that age is an extremely important variable. Other variables are less important, but a few are still worth considering
+
+Confusion Matrix Stuff
+```{r}
+#from caret package
+predictions <- factor(rf_class)
+trueValues <- factor(test_y_num)
+cm <- confusionMatrix(data = predictions, reference = trueValues, mode = 'everything', positive = '1')
+print(cm)
+```
+MCC my Beloved
+- Although this also performs quite badly.
+- Although this does indicate that the model is doing better than random guessing which would give a result of 0.
+```{r}
+library(mltools)
+mcc(preds = predictions, actuals = trueValues)
+```
